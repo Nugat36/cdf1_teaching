@@ -22,9 +22,8 @@ Describe typical classes found in project
 
 from .geometry_basics import *
 from .algorithms import *
-from .floor_pattern import generate_floor
 from .material_processes_0 import *
 
 # If you add a new python file...
 
-__all__ = []
+__all__ = ["simulate_water_ripples"]
