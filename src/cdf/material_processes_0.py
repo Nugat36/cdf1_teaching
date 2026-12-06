@@ -298,13 +298,40 @@ def _normalize_time_phase(time_val):
 
 
 def _time_profile(time_phase):
-    """Return the assumed agitation preset for a selected dry-sand phase."""
+    """Return assumed vibration settings for a dry-sand day-phase scenario."""
     profiles = {
-        1: ("Morning", 0.68, 0.55, 0.08, 0.30, 0.10, 0.70, 1.30),
-        2: ("Noon", 1.00, 0.95, 0.35, 0.80, 0.32, 0.40, 1.60),
-        3: ("Evening", 1.75, 1.45, 0.90, 2.30, 0.60, 0.15, 2.25),
+        1: {"name": "Morning", "frequency_hz": 25.0, "acceleration_g": 0.6},
+        2: {"name": "Noon", "frequency_hz": 35.0, "acceleration_g": 1.1},
+        3: {"name": "Evening", "frequency_hz": 50.0, "acceleration_g": 2.0},
     }
     return profiles[time_phase]
+
+
+def _make_noise_lattice(seed, divisions):
+    """Create a deterministic smooth-noise lattice in [-1, 1]."""
+    rng = random.Random(int(seed) + 5801)
+    return [
+        [rng.uniform(-1.0, 1.0) for _ in range(divisions + 1)]
+        for _ in range(divisions + 1)
+    ]
+
+
+def _sample_noise_lattice(lattice, x, y):
+    """Bilinearly sample a smoothstep-interpolated noise lattice."""
+    divisions = len(lattice) - 1
+    x = max(0.0, min(1.0, x)) * divisions
+    y = max(0.0, min(1.0, y)) * divisions
+    ix = min(divisions - 1, int(math.floor(x)))
+    iy = min(divisions - 1, int(math.floor(y)))
+    tx = x - ix
+    ty = y - iy
+    tx = tx * tx * (3.0 - 2.0 * tx)
+    ty = ty * ty * (3.0 - 2.0 * ty)
+    a = lattice[ix][iy] + (lattice[ix + 1][iy] - lattice[ix][iy]) * tx
+    b = lattice[ix][iy + 1] + (
+        lattice[ix + 1][iy + 1] - lattice[ix][iy + 1]
+    ) * tx
+    return a + (b - a) * ty
 
 
 def _make_tap_strength_scales(seed, tap_count, minimum, maximum, randomize):
@@ -531,10 +558,13 @@ def _compute_heightfield(
     tolerance,
     wall_fade_wavelengths,
     randomize_tap_strengths,
+    vibration_frequency_hz,
+    vibration_acceleration_g,
 ):
     """
-    Build a deterministic, vibration-inspired ripple target and relax it into a
-    mass-conserving static surface limited by the selected repose angle.
+    Build a deterministic vibration-inspired target and relax it into a
+    mass-conserving static surface. Pattern responses to Gamma and frequency
+    are phenomenological scalings, not calibrated granular constitutive laws.
     """
     base_plane = rg.Plane(rg.Point3d(0.0, 0.0, base_z), rg.Vector3d.ZAxis)
     bbox = boundary_curve.GetBoundingBox(True)
@@ -542,30 +572,44 @@ def _compute_heightfield(
     dy_box = max(bbox.Max.Y - bbox.Min.Y, tolerance * 100.0)
     span = math.hypot(dx_box, dy_box)
 
-    # Day phases are assumed agitation presets, not measured daily conditions.
-    if time_val is not None:
-        (
-            _,
-            freq_mult,
-            amp_mult,
-            cross_weight,
-            warp_strength,
-            tap_strength,
-            tap_strength_min,
-            tap_strength_max,
-        ) = _time_profile(time_val)
-    else:
-        freq_mult = 1.0
-        amp_mult = 1.0
-        cross_weight = 0.35
-        warp_strength = 0.85
-        tap_strength = 0.32
-        tap_strength_min = 0.40
-        tap_strength_max = 1.60
-
-    eff_input_freq = max(0.5, min(20.0, float(frequency) * freq_mult))
+    vibration_mobility = max(
+        0.0, min(1.5, (vibration_acceleration_g - 0.25) / 1.25)
+    )
+    frequency_scale = math.sqrt(vibration_frequency_hz / 35.0)
+    acceleration_frequency_scale = max(
+        0.75, min(1.25, 1.0 + 0.12 * (vibration_acceleration_g - 1.0))
+    )
+    eff_input_freq = max(
+        0.5,
+        min(
+            20.0,
+            float(frequency) * frequency_scale * acceleration_frequency_scale,
+        ),
+    )
     ripple_count = 2.6 * eff_input_freq + 3.0
+    amp_mult = math.sqrt(max(vibration_acceleration_g, 0.02) / 1.1)
     eff_amp_ratio = max(0.02, min(1.0, float(amplitude) * amp_mult))
+    cross_weight = 0.04 + 0.20 * vibration_mobility
+    warp_strength = 0.35 + 0.70 * math.sqrt(
+        max(vibration_acceleration_g, 0.0) / 1.1
+    )
+    tap_strength = 0.08 + 0.20 * vibration_acceleration_g
+    tap_variation = min(0.70, 0.12 + 0.28 * vibration_mobility)
+    tap_strength_min = 1.0 - tap_variation
+    tap_strength_max = 1.0 + tap_variation
+    noise_divisions = max(
+        4,
+        min(
+            12,
+            int(
+                round(
+                    3.0
+                    + 2.0 * math.sqrt(vibration_frequency_hz / 25.0)
+                    + vibration_mobility
+                )
+            ),
+        ),
+    )
     eff_tap_count = max(1, int(round(float(tap_count))))
     eff_tap_radius = max(span * 0.025, float(tap_size) * span)
     eff_wave_angle_deg = float(wave_angle_deg) % 180.0
@@ -620,6 +664,7 @@ def _compute_heightfield(
     max_tap_strength_scale = max(tap_strength_scales) if tap_strength_scales else 1.0
     warp_rng = random.Random(int(seed) + 4099)
     warp_phases = [warp_rng.uniform(0.0, 2.0 * math.pi) for _ in range(3)]
+    noise_lattice = _make_noise_lattice(int(seed) + int(time_val or 0), noise_divisions)
 
     inside = [[False] * ny for _ in range(nx)]
     raw_nodal = [[0.0] * ny for _ in range(nx)]
@@ -658,31 +703,44 @@ def _compute_heightfield(
             u = (px - center_x) / span
             v = (py - center_y) / span
             noise = (
-                0.60
-                * math.sin(2.0 * math.pi * (1.15 * u + 0.30 * v) + warp_phases[0])
-                * math.cos(2.0 * math.pi * (0.85 * v - 0.20 * u) + warp_phases[1])
-                + 0.40
-                * math.sin(2.0 * math.pi * (0.55 * u - 0.95 * v) + warp_phases[2])
+                0.72
+                * _sample_noise_lattice(
+                    noise_lattice,
+                    (px - bbox.Min.X) / dx_box,
+                    (py - bbox.Min.Y) / dy_box,
+                )
+                + 0.18
+                * math.sin(
+                    2.0 * math.pi * (1.15 * u + 0.30 * v) + warp_phases[0]
+                )
+                * math.cos(
+                    2.0 * math.pi * (0.85 * v - 0.20 * u) + warp_phases[1]
+                )
+                + 0.10
+                * math.sin(
+                    2.0 * math.pi * (0.55 * u - 0.95 * v) + warp_phases[2]
+                )
             )
             v_coord = -px * sa + py * ca
             c_coord = -px * sc + py * cc
-            w_dir = math.sin(k_wave * v_coord + warp_strength * noise)
-            w_cross = math.sin(k_wave * c_coord + 0.55 * warp_strength * noise)
-
-            w_tap = 0.0
+            phase_warp = warp_strength * noise
+            tap_phase_warp = 0.0
             for tp, phase, strength_scale in zip(
                 tap_points, tap_phases, tap_strength_scales
             ):
                 dist = math.hypot(px - tp.X, py - tp.Y)
-                falloff = math.exp(-dist / eff_tap_radius)
-                w_tap += (
-                    strength_scale
-                    * math.sin(0.75 * k_wave * dist + phase)
-                    * falloff
+                falloff = math.exp(
+                    -0.5 * (dist / max(eff_tap_radius, tolerance)) ** 2
                 )
-            w_tap /= math.sqrt(float(max(1, len(tap_points))))
+                tap_phase_warp += (
+                    strength_scale * math.sin(phase) * falloff
+                )
+            tap_phase_warp /= math.sqrt(float(max(1, len(tap_points))))
+            phase_warp += tap_strength * tap_phase_warp
 
-            wave = 0.78 * w_dir + cross_weight * 0.42 * w_cross + tap_strength * w_tap
+            w_dir = math.sin(k_wave * v_coord + phase_warp)
+            w_cross = math.sin(k_wave * c_coord + 0.55 * phase_warp)
+            wave = 0.78 * w_dir + cross_weight * 0.42 * w_cross
             wave = max(-1.0, min(1.0, wave))
             nodal = 1.0 - abs(wave) ** 0.75
             raw_nodal[i][j] = nodal
@@ -854,6 +912,13 @@ def _compute_heightfield(
         "eff_tap_radius": eff_tap_radius,
         "tap_strength_scale_min": min_tap_strength_scale,
         "tap_strength_scale_max": max_tap_strength_scale,
+        "vibration_frequency_hz": vibration_frequency_hz,
+        "vibration_acceleration_g": vibration_acceleration_g,
+        "vibration_amplitude_mm": (
+            9806.65 * vibration_acceleration_g
+            / (2.0 * math.pi * vibration_frequency_hz) ** 2
+        ),
+        "vibration_mobility": vibration_mobility,
         "eff_wave_angle_deg": eff_wave_angle_deg,
         "wall_fade_wavelengths": wall_fade_wavelengths,
         "effective_slope": effective_slope,
@@ -1218,20 +1283,22 @@ def simulate_water_ripples(
     tolerance=0.001,
     wall_fade=0.75,
     randomize_tap_strengths=1,
+    vibration_frequency_hz=None,
+    vibration_acceleration_g=None,
 ):
     """
     Generate a static final sand-ripple representation inside a container.
 
     The dry quartz-sand pattern is relaxed internally to a mass-conserving
     quasi-static surface; only the final geometry is returned (no animation or
-    intermediate frames). Day phases are assumed mechanical-agitation scenarios,
-    not predictions from clock time or measured environmental conditions.
+    intermediate frames). Vibration inputs describe vertical sinusoidal base
+    motion; day-phase defaults are scenarios, not measured conditions.
 
     container      : Rhino.Geometry.Brep (hollow wall frame / planar base) or closed Curve
-    time           : slider value 1/2/3 or None -- 1 morning, 2 noon, 3 evening
-                     (assumed agitation: low, moderate, high; evening has finer,
-                      more irregular ridges;
-                      set None to use raw slider values without a phase preset)
+    time           : slider value 1/2/3 or None -- 1 morning, 2 noon, 3 evening.
+                     Preset vibration: 25 Hz/0.6 g, 35 Hz/1.1 g, 50 Hz/2.0 g.
+                     These are assumed scenarios; None uses 35 Hz/1.1 g unless
+                     explicit vibration inputs are connected.
     frequency      : float in [0.5, 20.0] -- spatial ripple density, not Hz (default 10)
     amplitude      : float in [0.02, 1.0] -- target relief fraction before relaxation (default 0.25)
     tap_count      : int -- number of localized tap-distortion centers (default 3)
@@ -1240,8 +1307,11 @@ def simulate_water_ripples(
     max_slope      : float -- effective repose/relaxation angle in degrees (15..35)
     seed           : int -- seed for tap placement, phases, and strength variation
     randomize_tap_strengths : int in [0, 1] -- vary tap strengths deterministically
-                     from seed (0 equal; 1 uses phase bounds: morning 0.70..1.30,
-                     noon 0.40..1.60, evening 0.15..2.25)
+                     from seed (0 equal; 1 varies the local phase perturbation)
+    vibration_frequency_hz : float in [1, 200] -- vertical vibration frequency;
+                     overrides the time preset when connected
+    vibration_acceleration_g : float in [0, 5] -- peak base acceleration / gravity;
+                     overrides the time preset when connected
     representation : int or str -- 0/'mesh' (constant-slope heightfield),
                      1/'voxel' (3D cubic grid), 2/'particle' (equal-sized quartz grains)
     resolution     : int -- grid resolution for mesh & voxel representations (10..160, default 160)
@@ -1275,6 +1345,33 @@ def simulate_water_ripples(
     angle_val = 45.0 if wave_angle is None else float(wave_angle)
     slope_val = 35.0 if max_slope is None else float(max_slope)
     seed_val = 42 if seed is None else int(round(float(seed)))
+    vibration_preset = (
+        _time_profile(t_val)
+        if t_val is not None
+        else {"frequency_hz": 35.0, "acceleration_g": 1.1}
+    )
+    vibration_frequency_val = (
+        vibration_preset["frequency_hz"]
+        if vibration_frequency_hz is None
+        else float(vibration_frequency_hz)
+    )
+    vibration_acceleration_val = (
+        vibration_preset["acceleration_g"]
+        if vibration_acceleration_g is None
+        else float(vibration_acceleration_g)
+    )
+    if (
+        not math.isfinite(vibration_frequency_val)
+        or vibration_frequency_val < 1.0
+        or vibration_frequency_val > 200.0
+    ):
+        raise ValueError("vibration_frequency_hz must be between 1 and 200 Hz.")
+    if (
+        not math.isfinite(vibration_acceleration_val)
+        or vibration_acceleration_val < 0.0
+        or vibration_acceleration_val > 5.0
+    ):
+        raise ValueError("vibration_acceleration_g must be between 0 and 5 g.")
     random_strength_value = (
         1.0
         if randomize_tap_strengths is None
@@ -1309,6 +1406,8 @@ def simulate_water_ripples(
         tolerance=tol,
         wall_fade_wavelengths=wall_fade_val,
         randomize_tap_strengths=random_strengths_val,
+        vibration_frequency_hz=vibration_frequency_val,
+        vibration_acceleration_g=vibration_acceleration_val,
     )
 
     top_mesh = _build_top_surface_mesh(boundary, z_grid, inside, meta, res, tol)
@@ -1351,7 +1450,7 @@ def simulate_water_ripples(
     if t_val is None:
         phase_str = "Manual"
     else:
-        phase_str = "{} preset ({})".format(_time_profile(t_val)[0], t_val)
+        phase_str = "{} preset ({})".format(_time_profile(t_val)["name"], t_val)
     phase_str = "{} | random tap strengths={} | seed={}".format(
         phase_str, int(random_strengths_val), seed_val
     )
@@ -1364,7 +1463,8 @@ def simulate_water_ripples(
     depth_mm = meta["depth"] / unit_scale
     status = (
         "{} | size {:.1f} x {:.1f} cm ({:.0f} x {:.0f} mm), span {:.1f} cm "
-        "({:.0f} mm; {}) | f={:.1f} (~{:.0f} ridges), amp={:.2f} "
+        "({:.0f} mm; {}) | vibration={:.1f} Hz, Gamma={:.2f}, "
+        "displacement={:.3f} mm | f={:.1f} (~{:.0f} ridges), amp={:.2f} "
         "(relief {:.1f} mm), taps={} (r={:.2f} span, strength x{:.2f}..x{:.2f}), "
         "angle={:.0f} deg, "
         "repose={:.1f} deg, wall fade={:.2f} lambda, grid max={:.1f} deg, "
@@ -1378,6 +1478,9 @@ def simulate_water_ripples(
         span_mm / 10.0,
         span_mm,
         model_unit_name,
+        meta["vibration_frequency_hz"],
+        meta["vibration_acceleration_g"],
+        meta["vibration_amplitude_mm"],
         meta["eff_freq"],
         meta["ripple_count"],
         meta["eff_amplitude"],
