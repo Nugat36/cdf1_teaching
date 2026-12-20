@@ -32,9 +32,6 @@ else:
     from .algorithms import *
     from . import material_processes_0
     from .material_processes_0 import *
-    from .material_processes_1_mesh import *
-    from .material_processes_1_brep import *
-    from .material_processes_1_volume import *
 
 # If you add a new python file...
 
